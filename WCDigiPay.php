@@ -225,9 +225,9 @@ class WCDigiPay extends WC_Payment_Gateway
         return substr($mobile, 0, 4) . '***' . substr($mobile, -3);
     }
 
-    private function formatDigipayCallbackNote($order, $result, $amount, $providerId, $trackingCode, $type)
+    private function formatDigipayCallbackNote($order, $result, $amount, $providerId, $trackingCode, $type, $rrn = '', $psp = '')
     {
-        return sprintf(
+        $message = sprintf(
                 'بازگشت از درگاه دیجی‌پی — سفارش #%s<br/>وضعیت: %s<br/>کد رهگیری: %s<br/>مبلغ اعلامی درگاه: %s<br/>شناسه providerId: %s<br/>نوع پرداخت (type): %s',
                 esc_html((string) $order->get_order_number()),
                 esc_html((string) $result),
@@ -236,6 +236,151 @@ class WCDigiPay extends WC_Payment_Gateway
                 esc_html((string) $providerId),
                 esc_html((string) $type)
         );
+
+        if ($rrn !== '') {
+            $message .= '<br/>شماره مرجع بانکی (rrn): ' . esc_html((string) $rrn);
+        }
+
+        if ($psp !== '') {
+            $message .= '<br/>اطلاعات PSP: ' . esc_html((string) $psp);
+        }
+
+        return $message;
+    }
+
+    private function normalizeDigipayPsp($psp)
+    {
+        if (empty($psp)) {
+            return '';
+        }
+
+        if (is_array($psp)) {
+            return wp_json_encode(map_deep($psp, 'sanitize_text_field'));
+        }
+
+        return sanitize_text_field((string) $psp);
+    }
+
+    private function getDigipayOrderObject($order)
+    {
+        if ($order instanceof WC_Order) {
+            return $order;
+        }
+
+        $order_id = is_numeric($order) ? absint($order) : 0;
+
+        return $order_id ? wc_get_order($order_id) : false;
+    }
+
+    private function saveDigipayMeta($order, $meta_key, $value)
+    {
+        if ($value === null) {
+            return;
+        }
+
+        if (is_string($value) && $value === '') {
+            return;
+        }
+
+        $order_object = $this->getDigipayOrderObject($order);
+
+        if ($order_object) {
+            $order_object->update_meta_data($meta_key, $value);
+            return;
+        }
+
+        $order_id = is_numeric($order) ? absint($order) : 0;
+        if ($order_id) {
+            update_post_meta($order_id, $meta_key, $value);
+        }
+    }
+
+    private function storeDigipayTransactionData($order, $providerId = null, $trackingCode = null, $type = null, $rrn = null, $psp = null)
+    {
+        $order_object = $this->getDigipayOrderObject($order);
+        $order_reference = $order_object ?: $order;
+
+        $this->saveDigipayMeta($order_reference, '_dp_provider_id', $providerId);
+        $this->saveDigipayMeta($order_reference, '_dp_tracking_code', $trackingCode);
+        $this->saveDigipayMeta($order_reference, '_transaction_id', $trackingCode);
+        $this->saveDigipayMeta($order_reference, '_dp_type', $type);
+        $this->saveDigipayMeta($order_reference, '_dp_rrn', $rrn);
+        $this->saveDigipayMeta($order_reference, '_dp_psp', $psp);
+
+        if ($order_object) {
+            $order_object->save();
+        }
+    }
+
+    private function getDigipayBusinessErrorCodes()
+    {
+        return [1054, 9000, 9001, 9003, 9004, 9005, 9006, 9007, 9008, 9009, 9010, 9011, 9012, 9030, 9031];
+    }
+
+    private function extractDigipayErrorCode($exception)
+    {
+        if (!$exception instanceof Throwable) {
+            return 0;
+        }
+
+        $knownCodes = $this->getDigipayBusinessErrorCodes();
+        $code = (int) $exception->getCode();
+
+        if (in_array($code, $knownCodes, true)) {
+            return $code;
+        }
+
+        if (preg_match('/\b(1054|9000|9001|9003|9004|9005|9006|9007|9008|9009|9010|9011|9012|9030|9031)\b/', $exception->getMessage(), $matches)) {
+            return (int) $matches[1];
+        }
+
+        return 0;
+    }
+
+    private function getDigipayErrorReason($code)
+    {
+        $reasons = [
+                1054 => 'اطلاعات ورودی اشتباه می‌باشد',
+                9000 => 'اطلاعات خرید یافت نشد',
+                9001 => 'توکن پرداخت معتبر نمی‌باشد',
+                9003 => 'خرید مورد نظر منقضی شده است',
+                9004 => 'خرید مورد نظر درحال انجام است',
+                9005 => 'خرید قابل پرداخت نمی‌باشد',
+                9006 => 'خطا در برقراری ارتباط با درگاه پرداخت',
+                9007 => 'خرید با موفقیت انجام نشده است',
+                9008 => 'این خرید با داده‌های متفاوتی قبلاً ثبت شده است',
+                9009 => 'محدوده زمانی تایید تراکنش گذشته است',
+                9010 => 'تایید خرید ناموفق بود',
+                9011 => 'نتیجه تایید خرید نامشخص است',
+                9012 => 'وضعیت خرید برای این درخواست صحیح نمی‌باشد',
+                9030 => 'ورود شماره همراه برای کاربران ثبت‌نام شده الزامی است',
+                9031 => 'اعطای تیکت برای کاربر مورد نظر امکان‌پذیر نمی‌باشد',
+        ];
+
+        return $reasons[(int) $code] ?? '';
+    }
+
+    private function logDigipayFailureReasonNote($order, $code = 0, $fallbackMessage = '')
+    {
+        $reason = $code > 0 ? $this->getDigipayErrorReason($code) : '';
+        $detail = $reason !== '' ? $reason : $fallbackMessage;
+
+        if ($detail === '') {
+            return;
+        }
+
+        $message = $code > 0
+                ? sprintf(
+                        'علت ناموفق بودن/لغو تراکنش دیجی‌پی — کد %s: %s',
+                        esc_html((string) $code),
+                        esc_html($detail)
+                )
+                : sprintf(
+                        'علت ناموفق بودن/لغو تراکنش دیجی‌پی — %s',
+                        esc_html($detail)
+                );
+
+        $this->logDigipayOrderNote($order, $message);
     }
 
     public function digiPayPaymentRequest($order_id)
@@ -330,6 +475,7 @@ class WCDigiPay extends WC_Payment_Gateway
             $message = sprintf(__('خطا در هنگام ارسال به بانک : %s', 'woocommerce'), $message);
 
             $this->logDigipayOrderNote($order, $message);
+            $this->logDigipayFailureReasonNote($order, $this->extractDigipayErrorCode($e), $e->getMessage());
             wc_add_notice($message, 'error');
         }
 
@@ -358,11 +504,26 @@ class WCDigiPay extends WC_Payment_Gateway
             $providerId = isset($_POST['providerId']) ? sanitize_text_field(wp_unslash($_POST['providerId'])) : '';
             $trackingCode = isset($_POST['trackingCode']) ? sanitize_text_field(wp_unslash($_POST['trackingCode'])) : '';
             $type = !empty($_POST['type']) ? sanitize_text_field(wp_unslash($_POST['type'])) : '0';
+            $rrn = isset($_POST['rrn']) ? sanitize_text_field(wp_unslash($_POST['rrn'])) : '';
+            $psp = isset($_POST['psp']) ? $this->normalizeDigipayPsp(wp_unslash($_POST['psp'])) : '';
+            $storedProviderId = $providerId !== '' ? $providerId : (string) $order->get_order_number();
+
+            $this->storeDigipayTransactionData($order, $storedProviderId, $trackingCode, $type, $rrn, $psp);
 
             $this->logDigipayOrderNote(
                     $order,
-                    $this->formatDigipayCallbackNote($order, $result, $amount, $providerId, $trackingCode, $type)
+                    $this->formatDigipayCallbackNote($order, $result, $amount, $providerId, $trackingCode, $type, $rrn, $psp)
             );
+
+            if ($providerId === '') {
+                $this->logDigipayOrderNote(
+                        $order,
+                        sprintf(
+                                'هشدار — فیلد providerId در callback دیجی‌پی خالی بود؛ برای ادامه بررسی از شماره سفارش %s به عنوان مقدار جایگزین استفاده شد.',
+                                esc_html((string) $order->get_order_number())
+                        )
+                );
+            }
 
             if ($order->get_status() !== 'completed') {
 
@@ -391,7 +552,18 @@ class WCDigiPay extends WC_Payment_Gateway
 
                         try {
                             $result = $dp->verifyTicket($trackingCode, $verifyProviderId, $type);
-                            if ($result === true) {
+                            if (is_array($result)) {
+                                $verifyRrn = isset($result['rrn']) ? sanitize_text_field((string) $result['rrn']) : $rrn;
+                                $verifyPsp = $psp;
+
+                                if (!empty($result['pspCode']) || !empty($result['pspName'])) {
+                                    $verifyPsp = wp_json_encode(array_filter([
+                                            'pspCode' => sanitize_text_field((string) ($result['pspCode'] ?? '')),
+                                            'pspName' => sanitize_text_field((string) ($result['pspName'] ?? '')),
+                                    ]));
+                                }
+
+                                $this->storeDigipayTransactionData($order, $verifyProviderId, $trackingCode, $type, $verifyRrn, $verifyPsp);
                                 $result = update_post_meta($order_id, '_transaction_id', $trackingCode);
                                 if (!$result) {
                                     update_post_meta($order_id, '_transaction_id', $trackingCode);
@@ -422,15 +594,8 @@ class WCDigiPay extends WC_Payment_Gateway
                                 if ($msg) {
                                     wc_add_notice($msg, 'success');
                                 }
-                                wp_redirect(add_query_arg('wc_status', 'success', $this->get_return_url($order)));
-                            } else {
-                                $msg = str_replace(array('{transaction_id}', '{fault}'),
-                                        array($trackingCode, 'خطا در تایید تراکنش'),
-                                        wpautop(wptexturize($this->failedMassage)));
-                                if ($msg) {
-                                    wc_add_notice($msg, 'error');
-                                }
-                                return wp_redirect(wc_get_checkout_url());
+
+                                return wp_redirect(add_query_arg('wc_status', 'success', $this->get_return_url($order)));
                             }
                         } catch (\Throwable $e) {
                             $this->logDigipayOrderNote(
@@ -441,6 +606,7 @@ class WCDigiPay extends WC_Payment_Gateway
                                             esc_html((string) $trackingCode)
                                     )
                             );
+                            $this->logDigipayFailureReasonNote($order, $this->extractDigipayErrorCode($e), $e->getMessage());
                             $msg = str_replace(array('{transaction_id}', '{fault}'),
                                     array($trackingCode, $e->getMessage()), wpautop(wptexturize($this->failedMassage)));
 
@@ -460,6 +626,7 @@ class WCDigiPay extends WC_Payment_Gateway
                                         esc_html((string) $trackingCode)
                                 )
                         );
+                        $this->logDigipayFailureReasonNote($order, $this->extractDigipayErrorCode($e), $e->getMessage());
 
                         $msg = str_replace(array('{transaction_id}', '{fault}'), array($trackingCode, $e->getMessage()),
                                 wpautop(wptexturize($this->failedMassage)));
@@ -482,6 +649,7 @@ class WCDigiPay extends WC_Payment_Gateway
                                     esc_html((string) $amount)
                             )
                     );
+                    $this->logDigipayFailureReasonNote($order, 0, 'دیجی‌پی در callback فقط وضعیت FAILURE را برگرداند و کد خطای دقیق ارسال نشد.');
 
                     $msg = str_replace(array('{transaction_id}', '{fault}'), array($trackingCode, "تراکنش ناموفق بود"),
                             wpautop(wptexturize($this->failedMassage)));

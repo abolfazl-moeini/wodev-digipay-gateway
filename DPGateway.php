@@ -84,13 +84,20 @@ class DPGateway
 
         $responseCode = curl_getinfo($ch)['http_code'];
         if($responseCode != 200){
+            $resultData = @json_decode($result, true);
+            $businessStatus = isset($resultData['result']['status']) ? (int) $resultData['result']['status'] : 0;
+
             if ('oauth/token' === $endPoint) {
-                $authResponse = json_decode($result,true);
-                if (isset($authResponse['result']['message'])) {
-                    throw new Exception($authResponse['result']['message']);
-                } else {
-                    throw new Exception($authResponse['error']);
+                $authResponse = json_decode($result, true);
+                if (!is_array($authResponse)) {
+                    throw new Exception('پاسخ نامعتبر از سرویس احراز هویت دیجی‌پی', $responseCode);
                 }
+
+                if (isset($authResponse['result']['message'])) {
+                    throw new Exception($authResponse['result']['message'], $businessStatus ?: $responseCode);
+                }
+
+                throw new Exception($authResponse['error'] ?? 'خطا در احراز هویت درگاه دیجی‌پی', $businessStatus ?: $responseCode);
             }elseif($responseCode == 401 && $isJSON && $this->request_retries){
                 $this->access_token = $this->refresh_token = null;
                 $this->authenticate();
@@ -107,15 +114,12 @@ class DPGateway
 
 
             if(WP_DEBUG){
-                throw new Exception("[REQUEST_ERR][CODE:". $responseCode ."]" . $result. ((!empty($data['providerId'])) ? "[providerId:". $data['providerId'] ."]" : ''));
+                throw new Exception("[REQUEST_ERR][CODE:". $responseCode ."]" . $result. ((!empty($data['providerId'])) ? "[providerId:". $data['providerId'] ."]" : ''), $businessStatus ?: $responseCode);
             }else{
-                $resultData = @json_decode($result, true);
-
-
                 if($resultData && !empty($resultData['result'])){
                     $result = $resultData['result']['message'];
                 }
-                throw new Exception($result);
+                throw new Exception($result, $businessStatus ?: $responseCode);
             }
 
         }
@@ -188,15 +192,16 @@ class DPGateway
 
         }else{
 
+            $status = isset($data['result']['status']) ? (int) $data['result']['status'] : 0;
             $message = !empty($data['result']['message']) ? $data['result']['message'] : 'unknown error';
-            throw new Exception($message);
+            throw new Exception($message, $status);
         }
     }
 
     public function verifyTicket($trackingCode, $providerId, $type = 0)
     {
         if ($this->verify_retries > 3) {
-            throw new Exception("DP_ERR : MAX_RETRIES_EXCEEDED");
+            throw new Exception("DP_ERR : نتیجه تایید خرید نامشخص است", 9011);
         }
 
         $data = $this->request('purchases/verify?type=' . $type, [
@@ -209,7 +214,7 @@ class DPGateway
         $status = $data['result']['status'] ?? -1;
 
         if ($status == 0) {
-            return true;
+            return $data;
         }
 
         // Pending status → retry
@@ -220,7 +225,7 @@ class DPGateway
         }
 
         $message = !empty($data['result']['message']) ? $data['result']['message'] : 'unknown error';
-        throw new Exception("DP_ERR : " . $message);
+        throw new Exception("DP_ERR : " . $message, (int) $status);
     }
 
     public function refund($amount, $providerId, $trackingCode, $type = 0, $reason = null)
@@ -236,8 +241,9 @@ class DPGateway
         if(!empty($data['result']) && $data['result']['status'] == 0){
             return $data['trackingCode'];
         }else{
+            $status = isset($data['result']['status']) ? (int) $data['result']['status'] : 0;
             $message = !empty($data['result']['message']) ? $data['result']['message'] : 'unknown error';
-            throw new Exception($message);
+            throw new Exception($message, $status);
         }
     }
 
