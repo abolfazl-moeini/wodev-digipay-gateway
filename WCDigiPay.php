@@ -370,7 +370,7 @@ class WCDigiPay extends WC_Payment_Gateway
 
                     $currency = $order->get_currency();
                     $orderAmount = (int)$this->convertToIRR($order->order_total, $currency);
-                    $orderProviderId = (string) $order->get_order_number();
+                    $verifyProviderId = !empty($providerId) ? $providerId : (string) $order->get_order_number();
                     $dp = $this->digipayInit();
 
                     try {
@@ -390,7 +390,7 @@ class WCDigiPay extends WC_Payment_Gateway
                         }
 
                         try {
-                            $result = $dp->verifyTicket($trackingCode, $orderProviderId, $type);
+                            $result = $dp->verifyTicket($trackingCode, $verifyProviderId, $type);
                             if ($result === true) {
                                 $result = update_post_meta($order_id, '_transaction_id', $trackingCode);
                                 if (!$result) {
